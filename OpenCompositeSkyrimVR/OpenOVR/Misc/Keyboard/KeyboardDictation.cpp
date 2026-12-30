@@ -292,7 +292,7 @@ std::wstring KeyboardDictation::TakeText()
 	return std::exchange(core->text, {});
 }
 
-std::wstring KeyboardDictation::ForTyping(const std::wstring& spoken, wchar_t before, size_t room)
+std::wstring KeyboardDictation::ForTyping(const std::wstring& spoken, wchar_t before, size_t room, bool* droppedStop)
 {
 	std::wstring line;
 	int words = 0;
@@ -310,8 +310,11 @@ std::wstring KeyboardDictation::ForTyping(const std::wstring& spoken, wchar_t be
 	}
 	if (!line.empty() && line.back() == L' ')
 		line.pop_back();
-	if (words <= 4 && line.size() > 1 && line.back() == L'.' && line.find(L'.') == line.size() - 1)
+	const bool drop = words <= 4 && line.size() > 1 && line.back() == L'.' && line.find(L'.') == line.size() - 1;
+	if (drop)
 		line.pop_back();
+	if (droppedStop)
+		*droppedStop = drop;
 	if (!line.empty() && before != 0 && !std::iswspace(before) && !std::iswpunct(line.front()))
 		line.insert(line.begin(), L' ');
 	if (line.size() > room)

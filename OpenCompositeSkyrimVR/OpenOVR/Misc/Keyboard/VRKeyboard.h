@@ -194,9 +194,12 @@ private:
 	uint64_t lastDictationFrameMs = 0;
 	int dictationSide = 0; // the hand that pressed it feels the result
 	wchar_t lastSentChar = 0; // PC MODE has no text buffer: the character before the next dictation
+	bool dictationDroppedStop = false; // the next one puts it back, unless something was typed between
 	void UpdateDictation(uint64_t now);
 	void TypeDictation(const std::wstring& spoken);
 	KeyboardRect FindDictationButton() const;
+	int firstVisibleChar = 0; // of the text bar, which scrolls when the caret would leave it
+	void ScrollTextBar();
 	bool headLocked = false; // true = head-locked (viewSpace), false = world-anchored (floorSpace)
 	XrVector3f headWorldPos = {}; // Head position in world/view space, updated each frame
 

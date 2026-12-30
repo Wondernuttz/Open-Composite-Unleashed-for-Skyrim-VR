@@ -31,7 +31,7 @@ Closing the keyboard cancels a recording and gives the microphone back.
 - As characters only, never as key presses: spoken words cannot trigger the game's hotkeys, in VR MODE or PC MODE.
 - At the caret, up to the length the game allows, with a space in front where one is needed.
 - One line. Enter is never sent, so a console command waits for the player.
-- Phrases of up to four words lose the full stop speech-to-text ends them with. They are names and searches.
+- Phrases of up to four words lose the full stop speech-to-text ends them with. They are names and searches. Speaking on right after puts it back.
 
 ## Where the button is
 

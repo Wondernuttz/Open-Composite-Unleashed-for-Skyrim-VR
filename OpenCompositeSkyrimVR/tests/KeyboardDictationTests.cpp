@@ -335,9 +335,16 @@ static void Mashing()
 
 static void Typing()
 {
-	auto type = KeyboardDictation::ForTyping;
+	auto type = [](const std::wstring& spoken, wchar_t before, size_t room, bool* dropped = nullptr) {
+		return KeyboardDictation::ForTyping(spoken, before, room, dropped);
+	};
 	Check(type(L"Iron sword.", 0, 99) == L"Iron sword", "a name has no full stop");
 	Check(type(L"I will meet you at dawn.", 0, 99) == L"I will meet you at dawn.", "a sentence keeps it");
+	bool dropped = false;
+	type(L"Hello there.", 0, 99, &dropped);
+	Check(dropped, "and it is said that it was dropped");
+	type(L"Hello there", 0, 99, &dropped);
+	Check(!dropped, "but only then");
 	Check(type(L"Wait. What.", 0, 99) == L"Wait. What.", "so do several");
 	Check(type(L"Really?", 0, 99) == L"Really?" && type(L"Wait...", 0, 99) == L"Wait...", "and other marks");
 	Check(type(L"  one\r\n\ttwo\x01 three ", 0, 99) == L"one two three", "one line, no control characters");

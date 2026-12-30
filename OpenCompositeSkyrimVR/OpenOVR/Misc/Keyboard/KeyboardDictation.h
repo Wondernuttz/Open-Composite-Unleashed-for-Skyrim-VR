@@ -60,9 +60,9 @@ public:
 	/**
 	 * What to type for `spoken`: one line, no control characters, at most `room` characters. A space goes in front when
 	 * the character before the caret needs one. A phrase of up to four words loses its full stop: it is a name or a
-	 * search, not a sentence.
+	 * search, not a sentence. `droppedStop` says so, for when more is said after it.
 	 */
-	static std::wstring ForTyping(const std::wstring& spoken, wchar_t before, size_t room);
+	static std::wstring ForTyping(const std::wstring& spoken, wchar_t before, size_t room, bool* droppedStop = nullptr);
 
 private:
 	struct Core;
