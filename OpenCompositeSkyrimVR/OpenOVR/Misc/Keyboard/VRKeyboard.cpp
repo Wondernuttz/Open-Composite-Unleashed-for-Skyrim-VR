@@ -92,6 +92,7 @@ struct KbThemeDef {
 	// Pixel nudges aligning drawn controls with background art (draw + hit-test)
 	int modeBtnOffX, modeBtnOffY;
 	int lockBtnOffX, lockBtnOffY;
+	int lockArtWidth; // art that reaches out to the left of LOCK
 	// Modern themes reuse the dark SkyUI panel but draw Configurator-style
 	// rounded keys and a soft accent glow in the runtime pixel buffer.
 	bool modernKeys;
@@ -238,6 +239,7 @@ static const KbThemeDef K_THEMES[] = {
 	    .modeBtnOffY = 6,
 	    .lockBtnOffX = -18,
 	    .lockBtnOffY = 2,
+	    .lockArtWidth = 26,
 	},
 	{
 	    // Sovngarde — night-sky art, always-white letters with dark outline for readability
@@ -1496,11 +1498,13 @@ VRKeyboard::VRKeyboard(ID3D11Device* dev, uint64_t userValue, uint32_t maxLength
 	// }
 	OOVR_LOG("VR keyboard resources: 2 private swapchains (panel, console) plus shared laser atlas");
 	g_ocuKeyboardActive.store(true, std::memory_order_release);
+	KeyboardDictation::Shared().Open();
 }
 
 VRKeyboard::~VRKeyboard()
 {
 	g_ocuKeyboardActive.store(false, std::memory_order_release);
+	KeyboardDictation::Shared().Close();
 	ReleaseAllHeldPCKeys();
 	if (crosshairChain != XR_NULL_HANDLE) {
 		xrDestroySwapchain(crosshairChain);
@@ -1663,6 +1667,132 @@ void VRKeyboard::PasteConsoleClipboard()
     }
     consoleStatus = L"Pasted - Enter to run";
 #endif
+}
+
+void VRKeyboard::UpdateDictation(uint64_t now)
+{
+	KeyboardDictation& dictation = KeyboardDictation::Shared();
+	if (const std::wstring spoken = dictation.TakeText(); !spoken.empty()) {
+		TypeDictation(spoken);
+		TriggerHaptic(dictationSide);
+	}
+
+	const KeyboardDictation::View view = dictation.Look();
+	if (view != dictationView) {
+		OOVR_DEBUG_LOGF("[KB] Dictation: state %d, notice %d", int(view.state), int(view.notice));
+		if (view.state == KeyboardDictation::State::Listening)
+			TriggerHaptic(dictationSide); // speak now
+		dictationView = view;
+		dictationSince = now;
+		dirty = true;
+	}
+	const bool animated = view.state == KeyboardDictation::State::Listening
+	    || view.state == KeyboardDictation::State::Writing;
+	if (animated && now - lastDictationFrameMs >= 100) {
+		lastDictationFrameMs = now;
+		dirty = true;
+	}
+}
+
+// As characters only, never as keys: a spoken word must not press the game's hotkeys.
+void VRKeyboard::TypeDictation(const std::wstring& spoken)
+{
+#ifdef _WIN32
+	const bool buffered = !sendInputOnly || consoleActive;
+	cursorPos = std::clamp(cursorPos, 0, int(text.size()));
+	size_t room = 1024;
+	if (consoleActive && maxLength == 0)
+		room = 256 - std::min<size_t>(256, text.size());
+	else if (buffered && maxLength != 0)
+		room = maxLength - std::min<size_t>(maxLength, text.size());
+	const wchar_t before = !buffered ? lastSentChar : cursorPos > 0 ? text[size_t(cursorPos) - 1] : L'\0';
+
+	const bool continues = dictationDroppedStop && before != 0 && room > 0;
+	std::wstring line = KeyboardDictation::ForTyping(spoken, before, continues ? room - 1 : room, &dictationDroppedStop);
+	if (continues && !line.empty())
+		line.insert(line.begin(), L'.');
+	for (const wchar_t ch : line)
+		PostCharToGame(ch);
+	if (buffered) {
+		text.insert(size_t(cursorPos), line);
+		cursorPos += int(line.size());
+	}
+	if (!line.empty())
+		lastSentChar = line.back();
+	consoleDirty = consoleDirty || consoleActive;
+	dirty = true;
+#endif
+}
+
+void VRKeyboard::ScrollTextBar()
+{
+	const auto& bar = layout->GetTextBarDesign();
+	const float scale = bar.fontScale > 0 ? bar.fontScale : 1.0f;
+	const int width = (bar.width > 0 ? std::max(8, int(std::round(bar.width))) : int(texWidth) - 240) - 22;
+	// The first character of a line that ends before `end`.
+	auto firstBefore = [&](int end) {
+		int room = width;
+		while (end > 0) {
+			room -= std::max(1, int(std::round(font->Width(text[size_t(end) - 1]) * scale)));
+			if (room < 0)
+				break;
+			--end;
+		}
+		return end;
+	};
+	const int caret = std::clamp(cursorPos, 0, int(text.size()));
+	firstVisibleChar = std::min(std::clamp(firstVisibleChar, firstBefore(caret), caret), firstBefore(int(text.size())));
+}
+
+KeyboardRect VRKeyboard::FindDictationButton() const
+{
+	if (dictationView.state == KeyboardDictation::State::Hidden || !layout || !theme)
+		return {};
+
+	// The same places as in HitTestLaser and Refresh.
+	const int padding = 6, marginH = 120, marginTop = 60, stripHeight = 32;
+	const int textBarY = GRAB_BAR_HEIGHT + marginTop;
+	const int stripY = textBarY - stripHeight - 4;
+	const int available = int(texWidth) - 2 * marginH;
+	const int keySize = (available - padding) / layout->GetWidth() - padding;
+	auto rounded = [](float value) { return int(std::round(value)); };
+	auto sizeOr = [&](float value, int normal) { return value > 0 ? std::max(8, rounded(value)) : normal; };
+
+	const auto& mode = layout->GetModeButtonDesign();
+	const auto& lock = layout->GetLockButtonDesign();
+	const KeyboardRect lockRect{
+		int(texWidth) - marginH - TOGGLE_BTN_WIDTH + theme->lockBtnOffX + rounded(layout->GetLockButtonOffsetX()),
+		stripY + theme->lockBtnOffY + rounded(layout->GetLockButtonOffsetY()),
+		sizeOr(lock.width, TOGGLE_BTN_WIDTH), sizeOr(lock.height, stripHeight)
+	};
+	std::vector<KeyboardRect> taken = {
+		{ lockRect.x - theme->lockArtWidth, lockRect.y, lockRect.w + theme->lockArtWidth, lockRect.h },
+		{ marginH + theme->modeBtnOffX + rounded(layout->GetModeButtonOffsetX()),
+		    stripY + theme->modeBtnOffY + rounded(layout->GetModeButtonOffsetY()),
+		    sizeOr(mode.width, CONSOLE_BTN_WIDTH), sizeOr(mode.height, stripHeight) },
+	};
+	// The buttons sit closer to the text bar than the gap the search keeps, and some themes nudge them lower still.
+	const int slack = 8;
+	if (!minimal) {
+		const auto& bar = layout->GetTextBarDesign();
+		taken.push_back({ marginH + rounded(layout->GetTextBarOffsetX()),
+		    textBarY + rounded(layout->GetTextBarOffsetY()) + slack,
+		    sizeOr(bar.width, available), sizeOr(bar.height, keySize) - slack });
+	}
+	const int keysY = (minimal ? marginTop : marginTop + keySize + padding) + GRAB_BAR_HEIGHT;
+	for (const auto& key : layout->GetKeymap()) {
+		const int x = marginH + int((keySize + padding) * key.x);
+		taken.push_back({ x, keysY + int((keySize + padding) * key.y) + slack,
+		    key.spansToRight ? int(texWidth) - marginH - x : int(keySize * key.w), int(keySize * key.h) - slack });
+	}
+	auto addControl = [&](int x, int y, float offsetX, float offsetY, const KeyboardLayout::ControlDesign& design) {
+		taken.push_back({ x + rounded(offsetX), y + rounded(offsetY), rounded(design.width), rounded(design.height) });
+	};
+	addControl(int(texWidth) - 106, 60, layout->GetOpacityControlOffsetX(), layout->GetOpacityControlOffsetY(), layout->GetOpacityControlDesign());
+	addControl(int(texWidth) - 106, 270, layout->GetTiltControlOffsetX(), layout->GetTiltControlOffsetY(), layout->GetTiltControlDesign());
+	addControl(39, 224, layout->GetSizeControlOffsetX(), layout->GetSizeControlOffsetY(), layout->GetSizeControlDesign());
+
+	return PlaceDictationButton({ marginH, 12, available, int(texHeight) - 24 }, taken, lockRect.y, 210, stripHeight);
 }
 
 wstring VRKeyboard::contents()
@@ -1910,9 +2040,17 @@ const std::vector<XrCompositionLayerBaseHeader*>& VRKeyboard::Update()
 			}
 		}
 
+		UpdateDictation(GetTickCount64());
+
 		// Laser pointer hit testing
 		for (int side = 0; side < 2; side++) {
+			const bool wasOnDictation = laserOnDictation[side];
 			int hitResult = HitTestLaser(side);
+			if (laserOnDictation[side] != wasOnDictation) {
+				dirty = true;
+				if (laserOnDictation[side])
+					TriggerHaptic(side);
+			}
 			if (hitResult >= 0) {
 				if (hitResult != selected[side]) {
 					selected[side] = hitResult;
@@ -2019,7 +2157,17 @@ const std::vector<XrCompositionLayerBaseHeader*>& VRKeyboard::Update()
 			if (trigJustPressed && laserOnConsole[side] && !grabActive) {
 				ReleaseAllHeldPCKeys();
 				sendInputOnly = !sendInputOnly;
+				dictationDroppedStop = false;
 				OOVR_DEBUG_LOGF("Mode toggle: sendInputOnly=%d (%s)", sendInputOnly, sendInputOnly ? "PC MODE" : "VR MODE");
+				dirty = true;
+				continue;
+			}
+
+			if (trigJustPressed && laserOnDictation[side] && !grabActive) {
+				PlayPressSound();
+				TriggerHaptic(side);
+				dictationSide = side;
+				KeyboardDictation::Shared().Press();
 				dirty = true;
 				continue;
 			}
@@ -2171,8 +2319,8 @@ const std::vector<XrCompositionLayerBaseHeader*>& VRKeyboard::Update()
 
 				// Walk through text characters to find nearest boundary
 				int accumX = 0;
-				int newPos = 0;
-				for (int i = 0; i < (int)text.size(); i++) {
+				int newPos = std::min(firstVisibleChar, int(text.size()));
+				for (int i = newPos; i < (int)text.size(); i++) {
 					int charW = std::max(1, int(std::round(font->Width(text[i]) * textScale)));
 					if (relX < accumX + charW / 2)
 						break;
@@ -2195,6 +2343,7 @@ const std::vector<XrCompositionLayerBaseHeader*>& VRKeyboard::Update()
 				}
 #endif
 				cursorPos = newPos;
+				dictationDroppedStop = false;
 				dirty = true;
 				continue;
 			}
@@ -2606,6 +2755,7 @@ int VRKeyboard::HitTestLaser(int side)
 	laserOnOpacityDown[side] = false;
 	laserOnSizeUp[side] = false;
 	laserOnSizeDown[side] = false;
+	laserOnDictation[side] = false;
 
 	std::shared_ptr<BaseInput> input = GetBaseInput();
 	if (!input || !input->AreActionsLoaded()) {
@@ -2757,6 +2907,11 @@ int VRKeyboard::HitTestLaser(int side)
 			laserOnSizeDown[side] = true;
 			return -11;
 		}
+	}
+
+	if (dictationButton.Contains(texX, texY)) {
+		laserOnDictation[side] = true;
+		return -12;
 	}
 
 	// Check invisible grab bar region (top strip of texture) — all drag
@@ -2922,7 +3077,8 @@ void VRKeyboard::HandleOverlayInput(vr::EVREye side, vr::VRControllerState_t sta
 		    && !laserOnConsole[(int)side] && !laserOnTextBar[(int)side]
 		    && !laserOnTiltUp[(int)side] && !laserOnTiltDown[(int)side]
 		    && !laserOnOpacityUp[(int)side] && !laserOnOpacityDown[(int)side]
-		    && !laserOnSizeUp[(int)side] && !laserOnSizeDown[(int)side];
+		    && !laserOnSizeUp[(int)side] && !laserOnSizeDown[(int)side]
+		    && !laserOnDictation[(int)side];
 
 		ULONGLONG now = GetTickCount64();
 		bool trigJustPressed = trigger && !trigger_last;
@@ -2966,12 +3122,16 @@ void VRKeyboard::HandleOverlayInput(vr::EVREye side, vr::VRControllerState_t sta
 	    && !laserOnConsole[(int)side] && !laserOnTextBar[(int)side]
 	    && !laserOnTiltUp[(int)side] && !laserOnTiltDown[(int)side]
 	    && !laserOnOpacityUp[(int)side] && !laserOnOpacityDown[(int)side]
-	    && !laserOnSizeUp[(int)side] && !laserOnSizeDown[(int)side]) {
+	    && !laserOnSizeUp[(int)side] && !laserOnSizeDown[(int)side]
+	    && !laserOnDictation[(int)side]) {
 		// Play press sound and haptic when key is actually activated
 		PlayPressSound();
 		TriggerHaptic((int)side);
 
 		wchar_t ch = caseMode == ECaseMode::LOWER ? key.ch : key.shift;
+		if (ch != L'\x01' && ch != L'\x02') // Shift and Caps
+			lastSentChar = ch >= L' ' ? ch : L'\0';
+		dictationDroppedStop = false;
 
 		if (sendInputMode) {
 			// ── SendInput mode: inject Windows keystrokes + buffer text for GetKeyboardText ──
@@ -4391,6 +4551,100 @@ void VRKeyboard::Refresh()
 			print(lockBtnX + (lockBtnW - lockTextW) / 2 + int(std::round(layout->GetLockTextOffsetX())),
 			    lockBtnY + lockTextYOff, lockColour, L"LOCK", false);
 		}
+
+		// ── Microphone button (left of LOCK), only while SkyrimNet can listen ──
+		dictationButton = FindDictationButton();
+		if (!dictationButton.Empty()) {
+			using State = KeyboardDictation::State;
+			using Notice = KeyboardDictation::Notice;
+			const KeyboardRect& button = dictationButton;
+			const bool hover = laserOnDictation[0] || laserOnDictation[1];
+			const bool listening = dictationView.state == State::Listening;
+			const bool writing = dictationView.state == State::Writing || dictationView.state == State::Starting;
+			const float seconds = (GetTickCount64() - dictationSince) / 1000.0f;
+
+			static constexpr uint8_t RECORDING[4] = { 186, 38, 30, 225 };
+			const uint8_t* fill = listening ? RECORDING
+			    : customStyle ? (hover && VS.hoverEnabled ? customHoverFill : writing ? customActiveFill : effectivePlateFill)
+			    : hover       ? T.btnFillHover
+			    : writing     ? T.btnFillActive
+			                  : T.btnFillIdle;
+			if (listening && !modernKeys) {
+				fillArea(button.x, button.y, button.w, button.h, fill[0], fill[1], fill[2], fill[3]);
+			} else if (listening || VS.topButtonPlatesEnabled) {
+				if (modernKeys) {
+					paintModernPlate(button.x, button.y, button.w, button.h, fill, hover || listening || writing);
+				} else {
+					fillArea(button.x, button.y, button.w, button.h, KBT4(btnBorder));
+					fillArea(button.x + 1, button.y + 1, button.w - 2, button.h - 2, fill[0], fill[1], fill[2], fill[3]);
+				}
+			}
+			const pix_t ink = listening || lowOpacity ? pix_t{ 255, 255, 255, 255 }
+			    : customStyle ? tp(hover && VS.hoverEnabled ? effectiveHoverInk : effectiveInk)
+			    : hover       ? tp(T.btnInkHover)
+			    : writing     ? tp(T.btnInkActive)
+			                  : tp(T.ink);
+
+			// Shapes by distance: covered inside, with one soft pixel at the edge.
+			const bool labelled = button.w > button.h * 3;
+			const wchar_t* const labels[] = { L"SPEAK", L"LISTENING", L"WRITING", L"NO SPEECH", L"MIC BUSY", L"FAILED" };
+			const wchar_t* label = labels[listening            ? 1
+			        : writing                                  ? 2
+			        : dictationView.notice == Notice::NoSpeech ? 3
+			        : dictationView.notice == Notice::Busy     ? 4
+			        : dictationView.notice == Notice::Failed   ? 5
+			                                                   : 0];
+			int widest = 1;
+			for (const wchar_t* one : labels)
+				widest = std::max(widest, int(font->Width(one)));
+			constexpr int ICON_WIDTH = 32; // with the space to the label
+			const float labelScale = std::min(1.0f, float(button.w - 16 - ICON_WIDTH) / widest);
+			const int labelW = int(font->Width(label) * labelScale);
+			const int labelX = button.x + (button.w - ICON_WIDTH - labelW) / 2 + ICON_WIDTH;
+			const float iconX = labelled ? labelX - ICON_WIDTH + 11.0f : button.x + button.w / 2.0f;
+			const float iconY = button.y + button.h / 2.0f;
+			auto drawShape = [&](pix_t colour, float opacity, auto distance) {
+				for (int py = button.y; py < button.y + button.h; ++py) {
+					for (int px = int(iconX) - 20; px <= int(iconX) + 20; ++px) {
+						const float cover = std::clamp(0.5f - distance(px + 0.5f - iconX, py + 0.5f - iconY), 0.0f, 1.0f);
+						if (cover > 0)
+							fillArea(px, py, 1, 1, colour.r, colour.g, colour.b, int(cover * opacity * colour.a));
+					}
+				}
+			};
+			auto toLine = [](float x, float y, float x1, float y1, float x2, float y2) {
+				const float dx = x2 - x1, dy = y2 - y1;
+				const float t = std::clamp(((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
+				return std::hypot(x - x1 - dx * t, y - y1 - dy * t);
+			};
+			if (writing) {
+				for (int dot = 0; dot < 3; ++dot) {
+					const float wave = 0.5f + 0.5f * std::sin(seconds * 6.0f - dot * 1.0f);
+					drawShape(ink, 0.35f + 0.65f * wave, [&](float x, float y) {
+						return std::hypot(x - (dot - 1) * 9.0f, y) - 3.0f;
+					});
+				}
+			} else {
+				if (listening) {
+					const float phase = std::fmod(seconds, 1.4f) / 1.4f;
+					drawShape(ink, 0.55f * (1.0f - phase), [&](float x, float y) {
+						return std::fabs(std::hypot(x, y) - (9.0f + phase * 10.0f)) - 1.0f;
+					});
+				}
+				drawShape(ink, 1.0f, [&](float x, float y) {
+					const float capsule = toLine(x, y, 0, -6.5f, 0, -0.5f) - 4.0f;
+					const float cradle = y >= -0.5f ? std::fabs(std::hypot(x, y + 0.5f) - 7.5f) - 1.0f
+					                                : std::hypot(std::fabs(x) - 7.5f, y + 0.5f) - 1.0f;
+					const float stem = toLine(x, y, 0, 7.5f, 0, 11.0f) - 1.0f;
+					const float foot = toLine(x, y, -4.5f, 11.0f, 4.5f, 11.0f) - 1.0f;
+					return std::min(std::min(capsule, cradle), std::min(stem, foot));
+				});
+			}
+			if (labelled) {
+				drawCenteredText(label, labelX, button.y, labelW, button.h, 0, 0, labelScale, ink,
+				    customStyle && effectiveOutline && !listening);
+			}
+		}
 	}
 
 	int kbWidth = layout->GetWidth();
@@ -4777,19 +5031,28 @@ void VRKeyboard::Refresh()
 			pix_t targetColour = useWhiteInk ? pix_t{ 255, 255, 255, 255 } : tp(effectiveInk);
 			const float textScale = textBarDesign.fontScale > 0 ? textBarDesign.fontScale : 1.0f;
 			const int textStartX = textBarX + BORD + 6;
-			if (textBarDesign.fontScale > 0 && !text.empty()) {
-				int textWidth = std::max(1, int(std::round(font->Width(text) * textScale)));
-				drawCenteredText(text, textStartX, textBarY, textWidth, textBarH,
+			ScrollTextBar();
+			const int firstChar = firstVisibleChar;
+			int visibleChars = 0;
+			for (int width = 0; firstChar + visibleChars < (int)text.size(); ++visibleChars) {
+				width += std::max(1, int(std::round(font->Width(text[size_t(firstChar + visibleChars)]) * textScale)));
+				if (width > textBarW - 22)
+					break;
+			}
+			const std::wstring visible = text.substr(size_t(firstChar), size_t(visibleChars));
+			if (textBarDesign.fontScale > 0 && !visible.empty()) {
+				int textWidth = std::max(1, int(std::round(font->Width(visible) * textScale)));
+				drawCenteredText(visible, textStartX, textBarY, textWidth, textBarH,
 				    0, 0, textScale, targetColour, effectiveOutline);
 			} else {
-				print(textStartX, textBarY + BORD + 4, targetColour, text);
+				print(textStartX, textBarY + BORD + 4, targetColour, visible);
 			}
 
 			// Blinking text cursor
 			bool cursorVisible = ((GetTickCount64() / 500) % 2) == 0;
 			if (cursorVisible) {
 				int cursorX = textStartX;
-				for (int i = 0; i < cursorPos && i < (int)text.size(); i++)
+				for (int i = firstChar; i < cursorPos && i < (int)text.size(); i++)
 					cursorX += std::max(1, int(std::round(font->Width(text[i]) * textScale)));
 				int cursorY = textBarY + BORD + 2;
 				int cursorH = std::max(2, textBarH - BORD * 2 - 4);

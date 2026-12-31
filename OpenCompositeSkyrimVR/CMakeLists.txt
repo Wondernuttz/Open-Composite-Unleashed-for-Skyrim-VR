@@ -330,6 +330,7 @@ add_library(OCCore STATIC
 	OpenOVR/Misc/xrmoreutils.cpp
 	OpenOVR/Misc/OneEuroFilterRotation.cpp
 	OpenOVR/Misc/OneEuroFilterPosition.cpp
+	OpenOVR/Misc/Keyboard/KeyboardDictation.cpp
 	OpenOVR/Misc/Keyboard/KeyboardLayout.cpp
 	OpenOVR/Misc/Keyboard/SudoFontMeta.cpp
 	OpenOVR/Misc/Keyboard/LaserRaySmoothing.cpp
@@ -402,6 +403,7 @@ add_library(OCCore STATIC
 	OpenOVR/Misc/debug_helper.h
 	OpenOVR/Misc/ini.h
 	OpenOVR/Misc/json/json-forwards.h
+	OpenOVR/Misc/Keyboard/KeyboardDictation.h
 	OpenOVR/Misc/Keyboard/KeyboardLayout.h
 	OpenOVR/Misc/Keyboard/SudoFontMeta.h
 	OpenOVR/Misc/Keyboard/LaserRaySmoothing.h
@@ -917,6 +919,9 @@ if (WIN32)
     add_executable(OCUKeyboardModifierTest EXCLUDE_FROM_ALL tests/KeyboardModifierTests.cpp "${CMAKE_BINARY_DIR}/tests/KeyboardModifierProduction.inc")
     target_include_directories(OCUKeyboardModifierTest PRIVATE "${CMAKE_BINARY_DIR}/tests" "${CMAKE_CURRENT_SOURCE_DIR}")
     set_target_properties(OCUKeyboardModifierTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_executable(OCUKeyboardDictationTest EXCLUDE_FROM_ALL tests/KeyboardDictationTests.cpp OpenOVR/Misc/Keyboard/KeyboardDictation.cpp)
+    target_include_directories(OCUKeyboardDictationTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(OCUKeyboardDictationTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
     add_executable(OCUCableTrackingTest EXCLUDE_FROM_ALL tests/CableTrackingTests.cpp)
     target_include_directories(OCUCableTrackingTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     set_target_properties(OCUCableTrackingTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
